@@ -4,6 +4,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.util.Base64;
+import android.util.Log;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -17,23 +18,45 @@ import com.google.mlkit.vision.label.ImageLabel;
 import com.google.mlkit.vision.label.ImageLabeler;
 import com.google.mlkit.vision.label.ImageLabeling;
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions;
-import com.google.mlkit.vision.text.Text;
 import com.google.mlkit.vision.text.TextRecognition;
 import com.google.mlkit.vision.text.TextRecognizer;
 import com.google.mlkit.vision.text.devanagari.DevanagariTextRecognizerOptions;
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.nio.FloatBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import ai.onnxruntime.OnnxTensor;
+import ai.onnxruntime.OrtEnvironment;
+import ai.onnxruntime.OrtSession;
+
 @CapacitorPlugin(name = "SmartVision")
 public class SmartVisionPlugin extends Plugin {
+
+    private static final String TAG = "SmartVisionPlugin";
+    private static final int CLIP_INPUT_SIZE = 256;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private ImageLabeler labeler;
     private TextRecognizer latinRecognizer;
     private TextRecognizer devanagariRecognizer;
+
+    private OrtEnvironment ortEnv;
+    private OrtSession clipSession;
+    private final Map<String, float[]> categoryEmbeddings = new HashMap<>();
 
     @Override
     public void load() {
@@ -45,6 +68,47 @@ public class SmartVisionPlugin extends Plugin {
         devanagariRecognizer = TextRecognition.getClient(
                 new DevanagariTextRecognizerOptions.Builder().build()
         );
+
+        executor.execute(() -> {
+            try {
+                loadCategoryEmbeddings();
+                ortEnv = OrtEnvironment.getEnvironment();
+                byte[] modelBytes = readAssetBytes("mobileclip_s0_image_int8.onnx");
+                OrtSession.SessionOptions sessionOptions = new OrtSession.SessionOptions();
+                sessionOptions.setIntraOpNumThreads(4);
+                clipSession = ortEnv.createSession(modelBytes, sessionOptions);
+                Log.i(TAG, "MobileCLIP2-S0 loaded successfully with " + categoryEmbeddings.size() + " categories.");
+            } catch (Exception e) {
+                Log.e(TAG, "Failed to load MobileCLIP2-S0: " + e.getMessage(), e);
+            }
+        });
+    }
+
+    private void loadCategoryEmbeddings() throws Exception {
+        byte[] jsonBytes = readAssetBytes("category_embeddings.json");
+        JSONObject root = new JSONObject(new String(jsonBytes, StandardCharsets.UTF_8));
+        Iterator<String> keys = root.keys();
+        while (keys.hasNext()) {
+            String category = keys.next();
+            JSONArray arr = root.getJSONArray(category);
+            float[] vec = new float[arr.length()];
+            for (int i = 0; i < arr.length(); i++) {
+                vec[i] = (float) arr.getDouble(i);
+            }
+            categoryEmbeddings.put(category, vec);
+        }
+    }
+
+    private byte[] readAssetBytes(String fileName) throws Exception {
+        try (InputStream is = getContext().getAssets().open(fileName);
+             ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
+            byte[] chunk = new byte[16384];
+            int n;
+            while ((n = is.read(chunk)) != -1) {
+                buffer.write(chunk, 0, n);
+            }
+            return buffer.toByteArray();
+        }
     }
 
     @PluginMethod
@@ -71,7 +135,6 @@ public class SmartVisionPlugin extends Plugin {
                 int origH = rawBitmap.getHeight();
                 float aspect = (float) origH / Math.max(1, origW);
 
-                // Strip top 6% (status bar) and bottom 8% (nav bar) on tall phone screenshots
                 if (aspect >= 1.65f && origH > 120) {
                     int topCrop = Math.round(origH * 0.06f);
                     int bottomCrop = Math.round(origH * 0.08f);
@@ -86,6 +149,9 @@ public class SmartVisionPlugin extends Plugin {
                 var labelsTask = labeler.process(inputImage);
                 var latinTask = latinRecognizer.process(inputImage);
                 var devTask = devanagariRecognizer.process(inputImage);
+
+                // Run MobileCLIP2-S0 while ML Kit runs in parallel
+                float[] imageEmbedding = runMobileClip(analysisBitmap);
 
                 Tasks.await(Tasks.whenAllComplete(labelsTask, latinTask, devTask));
 
@@ -115,16 +181,49 @@ public class SmartVisionPlugin extends Plugin {
                     }
                 }
 
+                String bestCategory = "";
+                float bestScore = -1f;
+                JSArray clipScoresArray = new JSArray();
+                JSArray embeddingArray = new JSArray();
+
+                if (imageEmbedding != null && !categoryEmbeddings.isEmpty()) {
+                    for (float v : imageEmbedding) {
+                        embeddingArray.put(Math.round(v * 100000f) / 100000.0);
+                    }
+
+                    List> scored = new ArrayList<>();
+                    for (Map.Entry<String, float[]> entry : categoryEmbeddings.entrySet()) {
+                        float sim = dotProduct(imageEmbedding, entry.getValue());
+                        scored.add(Map.entry(entry.getKey(), sim));
+                    }
+                    scored.sort((a, b) -> Float.compare(b.getValue(), a.getValue()));
+
+                    if (!scored.isEmpty()) {
+                        bestCategory = scored.get(0).getKey();
+                        bestScore = scored.get(0).getValue();
+                    }
+                    for (Map.Entry<String, Float> entry : scored) {
+                        JSObject scoreObj = new JSObject();
+                        scoreObj.put("category", entry.getKey());
+                        scoreObj.put("score", entry.getValue());
+                        clipScoresArray.put(scoreObj);
+                    }
+                }
+
                 JSObject ret = new JSObject();
                 ret.put("labels", labelsArray);
                 ret.put("extractedText", combinedText.toString());
                 ret.put("width", origW);
                 ret.put("height", origH);
                 ret.put("isScreenshot", aspect >= 1.65f);
+                ret.put("clipCategory", bestCategory);
+                ret.put("clipConfidence", bestScore);
+                ret.put("clipScores", clipScoresArray);
+                ret.put("embedding", embeddingArray);
                 call.resolve(ret);
 
             } catch (Exception e) {
-                call.reject("ML Kit analysis failed: " + e.getMessage(), e);
+                call.reject("SmartVision analysis failed: " + e.getMessage(), e);
             } finally {
                 if (analysisBitmap != null && analysisBitmap != rawBitmap && !analysisBitmap.isRecycled()) {
                     analysisBitmap.recycle();
@@ -136,13 +235,57 @@ public class SmartVisionPlugin extends Plugin {
         });
     }
 
+    private float[] runMobileClip(Bitmap bitmap) {
+        if (clipSession == null || ortEnv == null) return null;
+        Bitmap resized = null;
+        try {
+            resized = Bitmap.createScaledBitmap(bitmap, CLIP_INPUT_SIZE, CLIP_INPUT_SIZE, true);
+            int[] pixels = new int[CLIP_INPUT_SIZE * CLIP_INPUT_SIZE];
+            resized.getPixels(pixels, 0, CLIP_INPUT_SIZE, 0, 0, CLIP_INPUT_SIZE, CLIP_INPUT_SIZE);
+
+            // NCHW float tensor normalized to [0.0, 1.0] (mean=0, std=1)
+            FloatBuffer buffer = FloatBuffer.allocate(3 * CLIP_INPUT_SIZE * CLIP_INPUT_SIZE);
+            int channelStride = CLIP_INPUT_SIZE * CLIP_INPUT_SIZE;
+            float[] tensorData = buffer.array();
+
+            for (int i = 0; i < channelStride; i++) {
+                int argb = pixels[i];
+                tensorData[i] = ((argb >> 16) & 0xFF) / 255.0f;
+                tensorData[channelStride + i] = ((argb >> 8) & 0xFF) / 255.0f;
+                tensorData[2 * channelStride + i] = (argb & 0xFF) / 255.0f;
+            }
+
+            long[] shape = new long[]{1, 3, CLIP_INPUT_SIZE, CLIP_INPUT_SIZE};
+            try (OnnxTensor inputTensor = OnnxTensor.createTensor(ortEnv, buffer, shape);
+                 OrtSession.Result results = clipSession.run(Collections.singletonMap("image", inputTensor))) {
+                float[][] output = (float[][]) results.get(0).getValue();
+                return output[0];
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "MobileCLIP inference error: " + e.getMessage(), e);
+            return null;
+        } finally {
+            if (resized != null && resized != bitmap && !resized.isRecycled()) {
+                resized.recycle();
+            }
+        }
+    }
+
+    private float dotProduct(float[] a, float[] b) {
+        int len = Math.min(a.length, b.length);
+        float sum = 0f;
+        for (int i = 0; i < len; i++) {
+            sum += a[i] * b[i];
+        }
+        return sum;
+    }
+
     private String cleanText(String raw) {
         if (raw == null) return "";
         String cleaned = raw.replaceAll("\\s+", " ").trim();
         return cleaned.length() >= 3 ? cleaned : "";
     }
 
-    // Filter out isolated 1-2 char Devanagari hallucinations triggered by circuit traces or icons
     private String cleanDevanagariText(String raw) {
         if (raw == null) return "";
         String cleaned = raw.replaceAll("\\s+", " ").trim();
