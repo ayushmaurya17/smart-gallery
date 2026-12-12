@@ -13,6 +13,11 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.google.android.gms.tasks.Tasks;
+import com.google.mediapipe.framework.image.BitmapImageBuilder;
+import com.google.mediapipe.framework.image.MPImage;
+import com.google.mediapipe.tasks.genai.llminference.GraphOptions;
+import com.google.mediapipe.tasks.genai.llminference.LlmInference;
+import com.google.mediapipe.tasks.genai.llminference.LlmInferenceSession;
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.label.ImageLabel;
 import com.google.mlkit.vision.label.ImageLabeler;
@@ -26,17 +31,17 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.util.AbstractMap;
-import java.util.ArrayList;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.FloatBuffer;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -50,6 +55,18 @@ public class SmartVisionPlugin extends Plugin {
 
     private static final String TAG = "SmartVisionPlugin";
     private static final int CLIP_INPUT_SIZE = 256;
+    private static final int VLM_INPUT_SIZE = 448;
+    private static final String VLM_MODEL_FILENAME = "gemma-3n-E2B-it-int4.task";
+
+    private static final String VLM_CLASSIFICATION_PROMPT =
+            "Classify this image into EXACTLY ONE category from this list: " +
+            "Vehicles, Fashion, Shoes, Glasses, Gadgets, Health & Meds, Food, Travel, Books, " +
+            "AI & Code, People, Info & Receipts, Home & Decor, Other.\n" +
+            "Rules:\n" +
+            "- Focus ONLY on the primary physical product, object, or subject shown.\n" +
+            "- If this is a shopping app screenshot (Amazon, Myntra, Flipkart, BikeWale, etc.), ignore UI buttons, Q&A chips, ads, and ratings.\n" +
+            "- Respond ONLY with valid JSON and no extra text:\n" +
+            "{\"category\":\"<exact category>\",\"subject\":\"<short 2-5 word title>\",\"confidence\":0.95}";
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private ImageLabeler labeler;
@@ -59,6 +76,8 @@ public class SmartVisionPlugin extends Plugin {
     private OrtEnvironment ortEnv;
     private OrtSession clipSession;
     private final Map<String, float[]> categoryEmbeddings = new HashMap<>();
+
+    private LlmInference vlmInference;
 
     @Override
     public void load() {
@@ -111,6 +130,257 @@ public class SmartVisionPlugin extends Plugin {
             }
             return buffer.toByteArray();
         }
+    }
+
+    @PluginMethod
+    public void getVlmModelStatus(PluginCall call) {
+        File modelFile = getVlmModelFile();
+        boolean exists = modelFile.exists() && modelFile.length() > 100_000_000L; // >100 MB valid check
+        JSObject ret = new JSObject();
+        ret.put("ready", exists);
+        ret.put("loaded", vlmInference != null);
+        ret.put("path", modelFile.getAbsolutePath());
+        ret.put("sizeBytes", modelFile.exists() ? modelFile.length() : 0L);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void downloadVlmModel(PluginCall call) {
+        String downloadUrl = call.getString("url");
+        if (downloadUrl == null || downloadUrl.isEmpty()) {
+            call.reject("Missing model download url");
+            return;
+        }
+
+        executor.execute(() -> {
+            File targetFile = getVlmModelFile();
+            File tempFile = new File(targetFile.getParentFile(), VLM_MODEL_FILENAME + ".part");
+            HttpURLConnection conn = null;
+            try {
+                if (targetFile.getParentFile() != null && !targetFile.getParentFile().exists()) {
+                    targetFile.getParentFile().mkdirs();
+                }
+
+                long existingBytes = tempFile.exists() ? tempFile.length() : 0L;
+                URL url = new URL(downloadUrl);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                conn.setInstanceFollowRedirects(true);
+                if (existingBytes > 0) {
+                    conn.setRequestProperty("Range", "bytes=" + existingBytes + "-");
+                }
+                conn.connect();
+
+                int code = conn.getResponseCode();
+                boolean append = (code == HttpURLConnection.HTTP_PARTIAL);
+                if (!append) {
+                    existingBytes = 0L;
+                }
+
+                long contentLength = conn.getContentLengthLong();
+                long totalBytes = contentLength > 0 ? existingBytes + contentLength : -1L;
+
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream out = new FileOutputStream(tempFile, append)) {
+                    byte[] buffer = new byte[65536];
+                    long downloaded = existingBytes;
+                    int bytesRead;
+                    int lastPercent = -1;
+
+                    while ((bytesRead = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, bytesRead);
+                        downloaded += bytesRead;
+
+                        if (totalBytes > 0) {
+                            int percent = (int) ((downloaded * 100L) / totalBytes);
+                            if (percent != lastPercent) {
+                                lastPercent = percent;
+                                JSObject progress = new JSObject();
+                                progress.put("percent", percent);
+                                progress.put("downloadedBytes", downloaded);
+                                progress.put("totalBytes", totalBytes);
+                                notifyListeners("vlmDownloadProgress", progress);
+                            }
+                        }
+                    }
+                    out.flush();
+                }
+
+                if (targetFile.exists()) {
+                    targetFile.delete();
+                }
+                if (!tempFile.renameTo(targetFile)) {
+                    call.reject("Failed to finalize downloaded model file");
+                    return;
+                }
+
+                JSObject ret = new JSObject();
+                ret.put("ready", true);
+                ret.put("path", targetFile.getAbsolutePath());
+                ret.put("sizeBytes", targetFile.length());
+                call.resolve(ret);
+
+            } catch (Exception e) {
+                Log.e(TAG, "VLM model download failed: " + e.getMessage(), e);
+                call.reject("VLM model download failed: " + e.getMessage(), e);
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void classifyWithVlm(PluginCall call) {
+        String dataUrl = call.getString("dataUrl");
+        String imageUri = call.getString("uri");
+
+        if ((dataUrl == null || dataUrl.isEmpty()) && (imageUri == null || imageUri.isEmpty())) {
+            call.reject("Missing dataUrl or uri");
+            return;
+        }
+
+        executor.execute(() -> {
+            Bitmap rawBitmap = null;
+            Bitmap croppedBitmap = null;
+            Bitmap vlmBitmap = null;
+            MPImage mpImage = null;
+            LlmInferenceSession session = null;
+
+            try {
+                ensureVlmLoaded();
+
+                rawBitmap = decodeDownsampledBitmap(dataUrl, imageUri, 640);
+                if (rawBitmap == null) {
+                    call.reject("Unable to decode image bitmap");
+                    return;
+                }
+
+                int origW = rawBitmap.getWidth();
+                int origH = rawBitmap.getHeight();
+                float aspect = (float) origH / Math.max(1, origW);
+
+                // Trim e-commerce app search bar (top 14%) and nav/Q&A chips (bottom 12%) on tall screenshots
+                if (aspect >= 1.65f && origH > 160) {
+                    int topCrop = Math.round(origH * 0.14f);
+                    int bottomCrop = Math.round(origH * 0.12f);
+                    int croppedH = Math.max(64, origH - topCrop - bottomCrop);
+                    croppedBitmap = Bitmap.createBitmap(rawBitmap, 0, topCrop, origW, croppedH);
+                } else {
+                    croppedBitmap = rawBitmap;
+                }
+
+                vlmBitmap = Bitmap.createScaledBitmap(croppedBitmap, VLM_INPUT_SIZE, VLM_INPUT_SIZE, true);
+                mpImage = new BitmapImageBuilder(vlmBitmap).build();
+
+                LlmInferenceSession.LlmInferenceSessionOptions sessionOptions =
+                        LlmInferenceSession.LlmInferenceSessionOptions.builder()
+                                .setTopK(1)
+                                .setTemperature(0.0f)
+                                .setGraphOptions(GraphOptions.builder()
+                                        .setEnableVisionModality(true)
+                                        .build())
+                                .build();
+
+                session = LlmInferenceSession.createFromOptions(vlmInference, sessionOptions);
+                session.addQueryChunk(VLM_CLASSIFICATION_PROMPT);
+                session.addImage(mpImage);
+
+                String rawResponse = session.generateResponse();
+                JSONObject parsed = parseVlmJsonResponse(rawResponse);
+
+                JSObject ret = new JSObject();
+                ret.put("category", parsed.optString("category", "Other"));
+                ret.put("subject", parsed.optString("subject", ""));
+                ret.put("confidence", parsed.optDouble("confidence", 0.90));
+                ret.put("rawResponse", rawResponse);
+                call.resolve(ret);
+
+            } catch (Exception e) {
+                Log.e(TAG, "VLM classification failed: " + e.getMessage(), e);
+                call.reject("VLM classification failed: " + e.getMessage(), e);
+            } finally {
+                if (session != null) {
+                    try {
+                        session.close();
+                    } catch (Exception ignored) {}
+                }
+                if (mpImage != null) {
+                    try {
+                        mpImage.close();
+                    } catch (Exception ignored) {}
+                }
+                if (vlmBitmap != null && vlmBitmap != croppedBitmap && !vlmBitmap.isRecycled()) {
+                    vlmBitmap.recycle();
+                }
+                if (croppedBitmap != null && croppedBitmap != rawBitmap && !croppedBitmap.isRecycled()) {
+                    croppedBitmap.recycle();
+                }
+                if (rawBitmap != null && !rawBitmap.isRecycled()) {
+                    rawBitmap.recycle();
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void unloadVlm(PluginCall call) {
+        executor.execute(() -> {
+            if (vlmInference != null) {
+                try {
+                    vlmInference.close();
+                } catch (Exception ignored) {}
+                vlmInference = null;
+            }
+            JSObject ret = new JSObject();
+            ret.put("unloaded", true);
+            call.resolve(ret);
+        });
+    }
+
+    private void ensureVlmLoaded() throws Exception {
+        if (vlmInference != null) return;
+
+        File modelFile = getVlmModelFile();
+        if (!modelFile.exists() || modelFile.length() <= 100_000_000L) {
+            throw new IllegalStateException("Local VLM model is not downloaded yet.");
+        }
+
+        LlmInference.LlmInferenceOptions options = LlmInference.LlmInferenceOptions.builder()
+                .setModelPath(modelFile.getAbsolutePath())
+                .setMaxTokens(128)
+                .setMaxNumImages(1)
+                .build();
+
+        vlmInference = LlmInference.createFromOptions(getContext(), options);
+        Log.i(TAG, "Local MediaPipe VLM loaded from: " + modelFile.getAbsolutePath());
+    }
+
+    private JSONObject parseVlmJsonResponse(String raw) {
+        try {
+            if (raw == null) return new JSONObject();
+            int start = raw.indexOf('{');
+            int end = raw.lastIndexOf('}');
+            if (start >= 0 && end > start) {
+                return new JSONObject(raw.substring(start, end + 1));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Could not parse VLM JSON directly: " + raw);
+        }
+        JSONObject fallback = new JSONObject();
+        try {
+            fallback.put("category", "Other");
+            fallback.put("subject", "");
+            fallback.put("confidence", 0.5);
+        } catch (Exception ignored) {}
+        return fallback;
+    }
+
+    private File getVlmModelFile() {
+        File modelsDir = new File(getContext().getFilesDir(), "models");
+        return new File(modelsDir, VLM_MODEL_FILENAME);
     }
 
     @PluginMethod
@@ -194,39 +464,39 @@ public class SmartVisionPlugin extends Plugin {
                     }
 
                     int n = categoryEmbeddings.size();
-String[] cats = new String[n];
-float[] sims = new float[n];
-int idx = 0;
-for (Map.Entry<String, float[]> entry : categoryEmbeddings.entrySet()) {
-    cats[idx] = entry.getKey();
-    sims[idx] = dotProduct(imageEmbedding, entry.getValue());
-    idx++;
-}
+                    String[] cats = new String[n];
+                    float[] sims = new float[n];
+                    int idx = 0;
+                    for (Map.Entry<String, float[]> entry : categoryEmbeddings.entrySet()) {
+                        cats[idx] = entry.getKey();
+                        sims[idx] = dotProduct(imageEmbedding, entry.getValue());
+                        idx++;
+                    }
 
-for (int i = 0; i < n - 1; i++) {
-    for (int j = i + 1; j < n; j++) {
-        if (sims[j] > sims[i]) {
-            float tmpSim = sims[i];
-            sims[i] = sims[j];
-            sims[j] = tmpSim;
+                    for (int i = 0; i < n - 1; i++) {
+                        for (int j = i + 1; j < n; j++) {
+                            if (sims[j] > sims[i]) {
+                                float tmpSim = sims[i];
+                                sims[i] = sims[j];
+                                sims[j] = tmpSim;
 
-            String tmpCat = cats[i];
-            cats[i] = cats[j];
-            cats[j] = tmpCat;
-        }
-    }
-}
+                                String tmpCat = cats[i];
+                                cats[i] = cats[j];
+                                cats[j] = tmpCat;
+                            }
+                        }
+                    }
 
-if (n > 0) {
-    bestCategory = cats[0];
-    bestScore = sims[0];
-}
-for (int i = 0; i < n; i++) {
-    JSObject scoreObj = new JSObject();
-    scoreObj.put("category", cats[i]);
-    scoreObj.put("score", sims[i]);
-    clipScoresArray.put(scoreObj);
-}
+                    if (n > 0) {
+                        bestCategory = cats[0];
+                        bestScore = sims[0];
+                    }
+                    for (int i = 0; i < n; i++) {
+                        JSObject scoreObj = new JSObject();
+                        scoreObj.put("category", cats[i]);
+                        scoreObj.put("score", sims[i]);
+                        clipScoresArray.put(scoreObj);
+                    }
                 }
 
                 JSObject ret = new JSObject();

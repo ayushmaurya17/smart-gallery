@@ -23,10 +23,16 @@ import {
   Utensils,
   Laptop,
   User,
+  Download,
 } from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
 import {
   classifyImageOffline,
   initAIEngines,
+  checkVlmReady,
+  downloadLocalVlm,
+  unloadLocalVlm,
+  DEFAULT_VLM_MODEL_URL,
   type SortCategory,
 } from './services/aiSorter';
 import {
@@ -97,25 +103,54 @@ export function App() {
   const [engineStatus, setEngineStatus] = useState<string>('');
   const [scanProgress, setScanProgress] = useState({ current: 0, total: 0, currentFile: '', skipped: 0 });
 
+  // Local On-Device VLM state
+  const [vlmReady, setVlmReady] = useState<boolean | null>(null);
+  const [isDownloadingVlm, setIsDownloadingVlm] = useState(false);
+  const [vlmDownloadPercent, setVlmDownloadPercent] = useState(0);
+  const [vlmError, setVlmError] = useState<string | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Restore saved photos & categories from IndexedDB immediately on startup
+  // Restore saved photos & check local VLM model status on startup
   useEffect(() => {
     let active = true;
     (async () => {
-      const saved = await loadSavedPhotos();
+      const [saved, vlmStatus] = await Promise.all([
+        loadSavedPhotos(),
+        checkVlmReady().catch(() => ({ ready: false, path: '', sizeBytes: 0 })),
+      ]);
       if (!active) return;
+
       const hydrated: PhotoItem[] = saved.map((rec) => ({
         ...rec,
         url: URL.createObjectURL(rec.blob),
       }));
       setPhotos(hydrated);
+      setVlmReady(vlmStatus.ready);
       setIsRestoring(false);
     })();
     return () => {
       active = false;
     };
   }, []);
+
+  const handleDownloadVlm = async () => {
+    if (isDownloadingVlm) return;
+    setIsDownloadingVlm(true);
+    setVlmError(null);
+    setVlmDownloadPercent(0);
+
+    try {
+      const res = await downloadLocalVlm(DEFAULT_VLM_MODEL_URL, (prog) => {
+        setVlmDownloadPercent(prog.percent);
+      });
+      setVlmReady(res.ready);
+    } catch (err) {
+      setVlmError(err instanceof Error ? err.message : 'Download failed. Check internet & retry.');
+    } finally {
+      setIsDownloadingVlm(false);
+    }
+  };
 
   const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
@@ -143,42 +178,46 @@ export function App() {
 
     const sortedBatch: PhotoItem[] = [...photos];
 
-    for (let i = 0; i < newFiles.length; i++) {
-      const file = newFiles[i];
-      const url = URL.createObjectURL(file);
+    try {
+      for (let i = 0; i < newFiles.length; i++) {
+        const file = newFiles[i];
+        const url = URL.createObjectURL(file);
 
-      setScanProgress({
-        current: i + 1,
-        total: newFiles.length,
-        currentFile: file.name,
-        skipped: skippedCount,
-        
-      });
+        setScanProgress({
+          current: i + 1,
+          total: newFiles.length,
+          currentFile: file.name,
+          skipped: skippedCount,
+        });
 
-      const result = await classifyImageOffline(url);
+        const result = await classifyImageOffline(url);
 
-      const item: PhotoItem = {
-        id: `${file.name}-${file.lastModified}-${Date.now()}-${i}`,
-        name: file.name,
-        blob: file,
-        url,
-        category: result.category,
-        confidence: result.confidence,
-        needsReview: result.needsReview,
-        topCandidates: result.topCandidates,
-        extractedText: result.extractedText,
-        createdAt: Date.now(),
-      };
+        const item: PhotoItem = {
+          id: `${file.name}-${file.lastModified}-${Date.now()}-${i}`,
+          name: file.name,
+          blob: file,
+          url,
+          category: result.category,
+          confidence: result.confidence,
+          needsReview: result.needsReview,
+          topCandidates: result.topCandidates,
+          extractedText: result.extractedText,
+          createdAt: Date.now(),
+        };
 
-      sortedBatch.push(item);
-      setPhotos([...sortedBatch]);
-      await new Promise((r) => setTimeout(r, 15));
+        sortedBatch.push(item);
+        setPhotos([...sortedBatch]);
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      // Persist the updated library to local storage
+      await saveAllPhotos(toStoredRecords(sortedBatch));
+    } finally {
+      // Free VLM RAM after batch completes
+      await unloadLocalVlm().catch(() => {});
+      setIsScanning(false);
+      e.target.value = '';
     }
-
-    // Persist the updated library to local storage
-    await saveAllPhotos(toStoredRecords(sortedBatch));
-    setIsScanning(false);
-    e.target.value = '';
   };
 
   const handleAssignCategory = async (photoId: string, newCategory: SortCategory) => {
@@ -256,6 +295,8 @@ export function App() {
                     <Database className="w-3 h-3 text-emerald-400" />
                     {photos.length} items saved locally
                   </>
+                ) : vlmReady ? (
+                  '100% Offline Local VLM Ready'
                 ) : (
                   'Offline AI Vision & OCR Sorter'
                 )}
@@ -296,6 +337,49 @@ export function App() {
       </header>
 
       <main className="max-w-5xl mx-auto px-4 py-6 space-y-6">
+        {/* One-Time Local On-Device VLM Download Card (Native Android only) */}
+        {Capacitor.isNativePlatform() && vlmReady === false && (
+          <section className="rounded-2xl bg-cyan-500/10 border border-cyan-500/30 p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <Cpu className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-sm font-medium text-cyan-100">
+                    One-Time Setup: Download On-Device Vision-Language Model
+                  </p>
+                  <p className="text-xs text-cyan-200/75">
+                    Downloads the local Gemma-3n multimodal bundle (~1.5 GB) once to your phone so image scanning works 100% offline with zero internet.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                onClick={handleDownloadVlm}
+                disabled={isDownloadingVlm}
+                className="px-4 py-2 rounded-xl text-xs font-semibold bg-cyan-400 hover:bg-cyan-300 disabled:opacity-60 text-zinc-950 shrink-0 flex items-center gap-1.5 transition cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {isDownloadingVlm ? `Downloading ${vlmDownloadPercent}%...` : 'Download Local VLM'}
+              </button>
+            </div>
+
+            {isDownloadingVlm && (
+              <div className="w-full h-2 bg-zinc-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-linear-to-r from-cyan-400 to-emerald-400 transition-all duration-150"
+                  style={{ width: `${vlmDownloadPercent}%` }}
+                />
+              </div>
+            )}
+
+            {vlmError && (
+              <p className="text-xs text-rose-400">
+                {vlmError}
+              </p>
+            )}
+          </section>
+        )}
+
         {/* Live Scanner Progress Card */}
         {(isScanning || scanProgress.total > 0 || scanProgress.skipped > 0) && (
           <section className="rounded-2xl bg-zinc-900/90 border border-zinc-800 p-4 space-y-3">
@@ -304,7 +388,7 @@ export function App() {
                 {isScanning ? (
                   <>
                     <span className="w-2 h-2 rounded-full bg-cyan-400 animate-ping" />
-                    {engineStatus || 'AI Vision & OCR analyzing...'}
+                    {engineStatus || (vlmReady ? 'Local On-Device VLM inspecting...' : 'AI Vision & OCR analyzing...')}
                   </>
                 ) : (
                   <>

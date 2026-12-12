@@ -1,4 +1,4 @@
-import { registerPlugin, Capacitor } from '@capacitor/core';
+import { registerPlugin, Capacitor, type PluginListenerHandle } from '@capacitor/core';
 
 export interface SmartVisionLabel {
   text: string;
@@ -23,8 +23,36 @@ export interface SmartVisionResult {
   embedding?: number[];
 }
 
+export interface VlmModelStatus {
+  ready: boolean;
+  loaded?: boolean;
+  path: string;
+  sizeBytes: number;
+}
+
+export interface VlmClassificationResult {
+  category: string;
+  subject: string;
+  confidence: number;
+  rawResponse?: string;
+}
+
+export interface VlmDownloadProgress {
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+}
+
 interface SmartVisionPlugin {
   analyzeImage(options: { dataUrl?: string; uri?: string }): Promise<SmartVisionResult>;
+  getVlmModelStatus(): Promise<VlmModelStatus>;
+  downloadVlmModel(options: { url: string }): Promise<VlmModelStatus>;
+  classifyWithVlm(options: { dataUrl?: string; uri?: string }): Promise<VlmClassificationResult>;
+  unloadVlm(): Promise<{ unloaded: boolean }>;
+  addListener(
+    eventName: 'vlmDownloadProgress',
+    listenerFunc: (progress: VlmDownloadProgress) => void
+  ): Promise<PluginListenerHandle>;
 }
 
 const SmartVision = registerPlugin<SmartVisionPlugin>('SmartVision');
@@ -51,6 +79,7 @@ export interface ClassificationResult {
   needsReview: boolean;
   topCandidates: { category: SortCategory; score: number }[];
   extractedText: string;
+  subject?: string;
   embedding?: number[];
 }
 
@@ -72,7 +101,64 @@ const ALL_ACTIVE_CATEGORIES: ActiveCategory[] = [
   'Info',
 ];
 
-async function toCompactDataUrl(imageUrl: string, maxDimension = 512): Promise<string> {
+// Default Hugging Face direct download URL for Gemma-3n E2B multimodal MediaPipe .task bundle
+export const DEFAULT_VLM_MODEL_URL =
+  'https://huggingface.co/google/gemma-3n-E2B-it-litert-preview/resolve/main/gemma-3n-E2B-it-int4.task';
+
+export async function checkVlmReady(): Promise<VlmModelStatus> {
+  if (!Capacitor.isNativePlatform()) {
+    return { ready: false, loaded: false, path: '', sizeBytes: 0 };
+  }
+  return SmartVision.getVlmModelStatus();
+}
+
+export async function downloadLocalVlm(
+  url: string = DEFAULT_VLM_MODEL_URL,
+  onProgress?: (progress: VlmDownloadProgress) => void
+): Promise<VlmModelStatus> {
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('Local VLM download is only supported on Android');
+  }
+
+  let handle: PluginListenerHandle | null = null;
+  if (onProgress) {
+    handle = await SmartVision.addListener('vlmDownloadProgress', onProgress);
+  }
+
+  try {
+    return await SmartVision.downloadVlmModel({ url });
+  } finally {
+    if (handle) {
+      await handle.remove();
+    }
+  }
+}
+
+export async function unloadLocalVlm(): Promise<void> {
+  if (Capacitor.isNativePlatform()) {
+    await SmartVision.unloadVlm();
+  }
+}
+
+function mapVlmCategoryToSortCategory(rawCategory: string): SortCategory {
+  const c = (rawCategory || '').trim().toLowerCase();
+  if (c.includes('health') || c.includes('med')) return 'Health';
+  if (c.includes('vehicle') || c.includes('car') || c.includes('bike')) return 'Vehicles';
+  if (c.includes('fashion') || c.includes('cloth')) return 'Fashion';
+  if (c.includes('glass') || c.includes('eyewear')) return 'Glasses';
+  if (c.includes('shoe') || c.includes('footwear')) return 'Shoes';
+  if (c.includes('gadget') || c.includes('tech') || c.includes('electronic')) return 'Gadgets';
+  if (c === 'ai' || c.includes('ai & code') || c.includes('code')) return 'AI';
+  if (c.includes('book')) return 'Books';
+  if (c.includes('travel') || c.includes('place')) return 'Travel';
+  if (c.includes('food') || c.includes('drink')) return 'Food';
+  if (c.includes('people') || c.includes('person') || c.includes('portrait')) return 'People';
+  if (c.includes('info') || c.includes('receipt') || c.includes('document')) return 'Info';
+  if (c.includes('home') || c.includes('decor') || c.includes('product')) return 'Products';
+  return 'Uncategorized';
+}
+
+async function toCompactDataUrl(imageUrl: string, maxDimension = 640): Promise<string> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
@@ -94,7 +180,7 @@ async function toCompactDataUrl(imageUrl: string, maxDimension = 512): Promise<s
       }
 
       ctx.drawImage(img, 0, 0, targetW, targetH);
-      resolve(canvas.toDataURL('image/jpeg', 0.85));
+      resolve(canvas.toDataURL('image/jpeg', 0.88));
     };
     img.onerror = () => reject(new Error('Failed to decode image'));
     img.src = imageUrl;
@@ -103,13 +189,18 @@ async function toCompactDataUrl(imageUrl: string, maxDimension = 512): Promise<s
 
 export async function initAIEngines(onStatus?: (msg: string) => void) {
   if (Capacitor.isNativePlatform()) {
-    onStatus?.('Native MobileCLIP2-S0 + ML Kit OCR ready...');
+    const status = await checkVlmReady();
+    if (status.ready) {
+      onStatus?.('On-Device VLM + MobileCLIP2-S0 ready...');
+    } else {
+      onStatus?.('Local VLM model not downloaded yet (using MobileCLIP2-S0 fallback)...');
+    }
   } else {
-    onStatus?.('Running in Web preview mode (build Android APK for MobileCLIP + ML Kit)...');
+    onStatus?.('Running in Web preview mode (build Android APK for Local VLM)...');
   }
 }
 
-// Convert raw MobileCLIP cosine similarities (~0.18-0.34) into calibrated 0-1 probabilities
+// Fallback MobileCLIP normalization when the local VLM .task file is not downloaded yet
 function normalizeClipScores(clipScores: ClipCategoryScore[]): Map<ActiveCategory, number> {
   const result = new Map<ActiveCategory, number>();
   for (const cat of ALL_ACTIVE_CATEGORIES) {
@@ -137,182 +228,59 @@ function normalizeClipScores(clipScores: ClipCategoryScore[]): Map<ActiveCategor
   return result;
 }
 
-function scoreSignals(
-  labels: SmartVisionLabel[],
-  extractedText: string,
-  isScreenshot: boolean,
-  clipScores: ClipCategoryScore[]
-): Map<ActiveCategory, number> {
-  const clipProbs = normalizeClipScores(clipScores);
-  const mlKitMax = new Map<ActiveCategory, number>();
-  const ocrMax = new Map<ActiveCategory, number>();
-
-  for (const cat of ALL_ACTIVE_CATEGORIES) {
-    mlKitMax.set(cat, 0);
-    ocrMax.set(cat, 0);
-  }
-
-  const setMlKit = (cat: ActiveCategory, score: number) => {
-    if (score > (mlKitMax.get(cat) || 0)) {
-      mlKitMax.set(cat, Math.min(0.95, score));
-    }
-  };
-
-  const setOcr = (cat: ActiveCategory, score: number) => {
-    if (score > (ocrMax.get(cat) || 0)) {
-      ocrMax.set(cat, Math.min(0.96, score));
-    }
-  };
-
-  // 1. Visual Object Labels (ML Kit fallback/reinforcement)
-  for (const lbl of labels) {
-    const t = lbl.text.toLowerCase();
-    const c = lbl.confidence;
-
-    if (/\b(shoe|sneaker|footwear|boot|sandal|slipper)\b/.test(t)) {
-      setMlKit('Shoes', c * 0.85);
-    }
-    if (/\b(glasses|sunglasses|eyewear|goggles|spectacles)\b/.test(t)) {
-      setMlKit('Glasses', c * 0.92);
-    }
-    if (/\b(vehicle|car|motorcycle|bicycle|scooter|tire|wheel|automobile|motor vehicle)\b/.test(t)) {
-      setMlKit('Vehicles', c * 0.82);
-    }
-    if (/\b(medicine|pill|capsule|cosmetics|skin care|lotion|perfume|tube|jar|bottle)\b/.test(t)) {
-      setMlKit('Health', c * 0.80);
-    }
-    if (/\b(book|publication|comic|novel|magazine|notebook)\b/.test(t)) {
-      setMlKit('Books', c * 0.84);
-    }
-    if (/\b(clothing|shirt|jacket|jeans|trousers|dress|hat|cap|backpack|handbag|fashion|apparel)\b/.test(t)) {
-      setMlKit('Fashion', c * 0.82);
-    }
-    if (/\b(food|meal|dish|snack|drink|coffee|tea|fruit|vegetable|dessert|cake|pizza|burger|cuisine)\b/.test(t)) {
-      setMlKit('Food', c * 0.90);
-    }
-    if (/\b(mountain|beach|sea|ocean|monument|temple|church|mosque|architecture|nature|landscape|forest|river|waterfall|airplane|train)\b/.test(t)) {
-      setMlKit('Travel', c * 0.84);
-    }
-    if (/\b(computer|laptop|keyboard|mouse|monitor|headphones|watch|clock|electronics|gadget|circuit|hardware)\b/.test(t)) {
-      const weight = isScreenshot && t === 'electronics' ? 0.30 : 0.84;
-      setMlKit('Gadgets', c * weight);
-    }
-    if (/\b(person|portrait|selfie|face|smile|man|woman|human)\b/.test(t)) {
-      setMlKit('People', c * 0.78);
-    }
-    if (/\b(product|packaging|furniture|chair|desk|lamp|toy|tool)\b/.test(t)) {
-      setMlKit('Products', c * 0.70);
-    }
-    if (/\b(document|receipt|poster|menu|handwriting)\b/.test(t)) {
-      setMlKit('Info', c * 0.72);
-    }
-  }
-
-  // 2. High-Authority OCR Rules
-  const text = extractedText.toLowerCase().replace(/\s+/g, ' ').trim();
-  if (text.length >= 3) {
-    if (/(capsule|capsules|tablet|tablets|syrup|\bmg\b|\bmcg\b|\biu\b|astaxanthin|magnesium|omega|vitamin|protein|supplement|dosage|prescription|\brx\b|pharmacy|\bspf\b|serum|moisturizer|sunscreen|cleanser|face\s?wash|ointment|ace\.blend)/.test(text)) {
-      setOcr('Health', 0.92);
-    }
-    if (/(lenskart|eyeglass|sunglass|spectacle|blue\s?cut|zero\s?power|anti-glare|powered\s+blu|lenses|frames)/.test(text)) {
-      setOcr('Glasses', 0.94);
-    }
-    if (/(\bbike\b|\bbikes\b|motorcycle|scooter|helmet|ex-showroom|on-road|mileage|\bcc\b|\bbhp\b|torque|km\/l|kmpl|\babs\b|alloy|tyre|yamaha|royal\s?enfield|ktm|honda|mahindra|tata|suv|sedan)/.test(text)) {
-      setOcr('Vehicles', 0.91);
-    }
-    if (/(\bmouse\b|\bdpi\b|keyboard|smartwatch|smart\s?watch|earbuds|headphone|gpu|rtx|gtx|nvidia|ryzen|intel|motherboard|cabinet|ram|ssd|monitor|usb|wireless|steps)/.test(text)) {
-      setOcr('Gadgets', 0.89);
-    }
-    if (/(chatgpt|claude|gemini|openai|anthropic|\bllm\b|system\s+prompt|github|python|typescript|javascript|react|\bapi\b|ollama|vscode|terminal|localhost)/.test(text)) {
-      setOcr('AI', 0.90);
-    }
-    if (/(sneaker|footwear|uk\s?\d+|us\s?\d+|eu\s?\d+|nike|adidas|puma|jordan|reebok|new\s?balance|converse)/.test(text)) {
-      setOcr('Shoes', 0.91);
-    }
-    if (/(cotton|linen|oversized|hoodie|t-shirt|shirt|trouser|denim|kurta|myntra|ajio|zara|h&m)/.test(text)) {
-      setOcr('Fashion', 0.86);
-    }
-    if (/(pnr|flight|boarding|irctc|check-in|check-out|booking\s?id|itinerary|hotel|resort|terminal|gate|ghat|tour)/.test(text)) {
-      setOcr('Travel', 0.90);
-    }
-    if (/(swiggy|zomato|kcal|calories|ingredients|veg|non-veg|restaurant|cafe|menu|order\s?food)/.test(text)) {
-      setOcr('Food', 0.90);
-    }
-    if (/(chapter\s?\d+|isbn|author|published\s?by|edition|novel|paperback|hardcover|table\s?of\s?contents)/.test(text)) {
-      setOcr('Books', 0.90);
-    }
-    if (/(upi|paid\s?to|debited|credited|transaction\s?id|\butr\b|invoice|tax\s?invoice|\bgst\b|receipt|total\s?amount|\botp\b|aadhaar|pan\s?card|roll\s?no|exam|syllabus)/.test(text)) {
-      setOcr('Info', 0.91);
-    }
-    if (/(add\s?to\s?cart|buy\s?now|shop\s?now|price\s?crash|\bmrp\b|₹|rs\.|amazon|flipkart|meesho|discount|%\s?off|free\s?delivery)/.test(text)) {
-      setOcr('Products', 0.78);
-    }
-  }
-
-  // 3. Fuse MobileCLIP2-S0 (primary semantic vision) + ML Kit + OCR
-  const hasClip = Array.from(clipProbs.values()).some((v) => v > 0);
-  const finalScores = new Map<ActiveCategory, number>();
-
-  for (const cat of ALL_ACTIVE_CATEGORIES) {
-    const clip = clipProbs.get(cat) || 0;
-    const mlk = mlKitMax.get(cat) || 0;
-    const ocr = ocrMax.get(cat) || 0;
-
-    // MobileCLIP leads visual understanding; ML Kit acts as backup if CLIP wasn't loaded
-    const visualBase = hasClip ? Math.max(clip, mlk * 0.78) : mlk;
-    const base = Math.max(visualBase, ocr);
-
-    // Synergy boosts when multiple independent signals agree
-    let bonus = 0;
-    if (clip > 0.30 && ocr > 0.35) bonus += 0.05;
-    if (clip > 0.30 && mlk > 0.35) bonus += 0.04;
-
-    finalScores.set(cat, Math.min(0.99, base + bonus));
-  }
-
-  return finalScores;
-}
-
 export async function classifyImageOffline(imageUrl: string): Promise<ClassificationResult> {
-  const dataUrl = await toCompactDataUrl(imageUrl, 512);
+  const dataUrl = await toCompactDataUrl(imageUrl, 640);
 
-  let labels: SmartVisionLabel[] = [];
-  let extractedText = '';
-  let isScreenshot = false;
-  let clipScores: ClipCategoryScore[] = [];
-  let embedding: number[] | undefined;
-
-  if (Capacitor.isNativePlatform()) {
-    const res = await SmartVision.analyzeImage({ dataUrl });
-    labels = res.labels || [];
-    extractedText = (res.extractedText || '').replace(/\s+/g, ' ').trim();
-    isScreenshot = Boolean(res.isScreenshot);
-    clipScores = res.clipScores || [];
-    embedding = res.embedding;
+  if (!Capacitor.isNativePlatform()) {
+    return {
+      category: 'Uncategorized',
+      confidence: 0,
+      needsReview: true,
+      topCandidates: [],
+      extractedText: '',
+    };
   }
 
-  const scoreMap = scoreSignals(labels, extractedText, isScreenshot, clipScores);
+  // Run fast MobileCLIP + ML Kit OCR in parallel for instant search embeddings & text
+  const baseAnalysis = await SmartVision.analyzeImage({ dataUrl });
+  const extractedText = (baseAnalysis.extractedText || '').replace(/\s+/g, ' ').trim();
+  const embedding = baseAnalysis.embedding;
 
-  const ranked = Array.from(scoreMap.entries())
+  // Check if the 100% local on-device VLM model is downloaded
+  const vlmStatus = await SmartVision.getVlmModelStatus();
+  if (vlmStatus.ready) {
+    const vlmRes = await SmartVision.classifyWithVlm({ dataUrl });
+    const mappedCategory = mapVlmCategoryToSortCategory(vlmRes.category);
+    const confidence = Math.max(0, Math.min(0.99, Number(vlmRes.confidence) || 0.9));
+    const isLowConfidence = mappedCategory === 'Uncategorized' || confidence < 0.55;
+
+    return {
+      category: mappedCategory,
+      confidence,
+      needsReview: isLowConfidence,
+      topCandidates:
+        mappedCategory === 'Uncategorized'
+          ? []
+          : [{ category: mappedCategory, score: confidence }],
+      extractedText: (vlmRes.subject ? `${vlmRes.subject} — ${extractedText}` : extractedText).slice(0, 300),
+      subject: vlmRes.subject || '',
+      embedding,
+    };
+  }
+
+  // Fallback to pure MobileCLIP2-S0 (zero fragile regex overrides) if VLM model is not downloaded yet
+  const clipProbs = normalizeClipScores(baseAnalysis.clipScores || []);
+  const ranked = Array.from(clipProbs.entries())
     .map(([category, score]) => ({ category, score }))
     .sort((a, b) => b.score - a.score);
 
   const best = ranked[0];
-  const second = ranked[1];
-
   const isLowConfidence = !best || best.score < 0.40;
-  const isTooClose = Boolean(
-    best &&
-      second &&
-      best.score >= 0.40 &&
-      best.score - second.score < 0.08 &&
-      best.score < 0.80
-  );
 
   return {
     category: isLowConfidence ? 'Uncategorized' : best.category,
     confidence: best ? Math.min(0.99, best.score) : 0,
-    needsReview: isLowConfidence || isTooClose,
+    needsReview: true,
     topCandidates: ranked.filter((r) => r.score > 0.12).slice(0, 2),
     extractedText: extractedText.slice(0, 300),
     embedding,

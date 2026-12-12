@@ -11,6 +11,7 @@ android {
     namespace "com.ayush.smartgallery"
     compileSdk rootProject.ext.compileSdkVersion
     defaultConfig {
+        aaptOptions { noCompress "task", "bin", "tflite", "onnx" }
         applicationId "com.ayush.smartgallery"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
@@ -53,6 +54,8 @@ dependencies {
     implementation 'com.google.mlkit:text-recognition:16.0.1'
     implementation 'com.google.mlkit:text-recognition-devanagari:16.0.1'
     implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'
+    implementation 'com.google.mediapipe:tasks-genai:0.10.27'
+    implementation 'com.google.mediapipe:tasks-vision:0.10.26'
 }
 
 apply from: 'capacitor.build.gradle'
