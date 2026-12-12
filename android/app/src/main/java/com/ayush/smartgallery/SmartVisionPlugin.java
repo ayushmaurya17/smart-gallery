@@ -38,7 +38,7 @@ public class SmartVisionPlugin extends Plugin {
     @Override
     public void load() {
         ImageLabelerOptions labelOptions = new ImageLabelerOptions.Builder()
-                .setConfidenceThreshold(0.35f)
+                .setConfidenceThreshold(0.42f)
                 .build();
         labeler = ImageLabeling.getClient(labelOptions);
         latinRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
@@ -58,17 +58,31 @@ public class SmartVisionPlugin extends Plugin {
         }
 
         executor.execute(() -> {
-            Bitmap bitmap = null;
+            Bitmap rawBitmap = null;
+            Bitmap analysisBitmap = null;
             try {
-                bitmap = decodeDownsampledBitmap(dataUrl, imageUri, 512);
-                if (bitmap == null) {
+                rawBitmap = decodeDownsampledBitmap(dataUrl, imageUri, 512);
+                if (rawBitmap == null) {
                     call.reject("Unable to decode image bitmap");
                     return;
                 }
 
-                InputImage inputImage = InputImage.fromBitmap(bitmap, 0);
+                int origW = rawBitmap.getWidth();
+                int origH = rawBitmap.getHeight();
+                float aspect = (float) origH / Math.max(1, origW);
 
-                // Run ML Kit Image Labeling + Latin OCR + Devanagari OCR natively
+                // Strip top 6% (status bar) and bottom 8% (nav bar) on tall phone screenshots
+                if (aspect >= 1.65f && origH > 120) {
+                    int topCrop = Math.round(origH * 0.06f);
+                    int bottomCrop = Math.round(origH * 0.08f);
+                    int croppedH = Math.max(40, origH - topCrop - bottomCrop);
+                    analysisBitmap = Bitmap.createBitmap(rawBitmap, 0, topCrop, origW, croppedH);
+                } else {
+                    analysisBitmap = rawBitmap;
+                }
+
+                InputImage inputImage = InputImage.fromBitmap(analysisBitmap, 0);
+
                 var labelsTask = labeler.process(inputImage);
                 var latinTask = latinRecognizer.process(inputImage);
                 var devTask = devanagariRecognizer.process(inputImage);
@@ -88,34 +102,52 @@ public class SmartVisionPlugin extends Plugin {
 
                 StringBuilder combinedText = new StringBuilder();
                 if (latinTask.isSuccessful() && latinTask.getResult() != null) {
-                    Text latinResult = latinTask.getResult();
-                    if (!latinResult.getText().trim().isEmpty()) {
-                        combinedText.append(latinResult.getText().trim());
+                    String latin = cleanText(latinTask.getResult().getText());
+                    if (!latin.isEmpty()) {
+                        combinedText.append(latin);
                     }
                 }
                 if (devTask.isSuccessful() && devTask.getResult() != null) {
-                    String devText = devTask.getResult().getText().trim();
-                    if (!devText.isEmpty() && !combinedText.toString().contains(devText)) {
+                    String dev = cleanDevanagariText(devTask.getResult().getText());
+                    if (!dev.isEmpty() && !combinedText.toString().contains(dev)) {
                         if (combinedText.length() > 0) combinedText.append(" ");
-                        combinedText.append(devText);
+                        combinedText.append(dev);
                     }
                 }
 
                 JSObject ret = new JSObject();
                 ret.put("labels", labelsArray);
                 ret.put("extractedText", combinedText.toString());
-                ret.put("width", bitmap.getWidth());
-                ret.put("height", bitmap.getHeight());
+                ret.put("width", origW);
+                ret.put("height", origH);
+                ret.put("isScreenshot", aspect >= 1.65f);
                 call.resolve(ret);
 
             } catch (Exception e) {
                 call.reject("ML Kit analysis failed: " + e.getMessage(), e);
             } finally {
-                if (bitmap != null && !bitmap.isRecycled()) {
-                    bitmap.recycle();
+                if (analysisBitmap != null && analysisBitmap != rawBitmap && !analysisBitmap.isRecycled()) {
+                    analysisBitmap.recycle();
+                }
+                if (rawBitmap != null && !rawBitmap.isRecycled()) {
+                    rawBitmap.recycle();
                 }
             }
         });
+    }
+
+    private String cleanText(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw.replaceAll("\\s+", " ").trim();
+        return cleaned.length() >= 3 ? cleaned : "";
+    }
+
+    // Filter out isolated 1-2 char Devanagari hallucinations triggered by circuit traces or icons
+    private String cleanDevanagariText(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw.replaceAll("\\s+", " ").trim();
+        String lettersOnly = cleaned.replaceAll("[^\\p{InDevanagari}]", "");
+        return lettersOnly.length() >= 4 ? cleaned : "";
     }
 
     private Bitmap decodeDownsampledBitmap(String dataUrl, String imageUri, int maxDim) throws Exception {
@@ -130,7 +162,6 @@ public class SmartVisionPlugin extends Plugin {
             parsedUri = Uri.parse(imageUri);
         }
 
-        // First pass: bounds only
         BitmapFactory.Options opts = new BitmapFactory.Options();
         opts.inJustDecodeBounds = true;
         if (rawBytes != null) {
@@ -148,7 +179,6 @@ public class SmartVisionPlugin extends Plugin {
             inSampleSize *= 2;
         }
 
-        // Second pass: actual subsampled decode
         BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
         decodeOpts.inSampleSize = inSampleSize;
         decodeOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
