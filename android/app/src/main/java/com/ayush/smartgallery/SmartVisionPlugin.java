@@ -193,21 +193,38 @@ public class SmartVisionPlugin extends Plugin {
                         embeddingArray.put(Math.round(v * 100000f) / 100000.0);
                     }
 
-                    List> scored = new ArrayList<>();
+                    int n = categoryEmbeddings.size();
+String[] cats = new String[n];
+float[] sims = new float[n];
+int idx = 0;
 for (Map.Entry<String, float[]> entry : categoryEmbeddings.entrySet()) {
-    float sim = dotProduct(imageEmbedding, entry.getValue());
-    scored.add(new AbstractMap.SimpleEntry<>(entry.getKey(), sim));
+    cats[idx] = entry.getKey();
+    sims[idx] = dotProduct(imageEmbedding, entry.getValue());
+    idx++;
 }
-scored.sort((a, b) -> Float.compare(b.getValue(), a.getValue()));
 
-if (!scored.isEmpty()) {
-    bestCategory = scored.get(0).getKey();
-    bestScore = scored.get(0).getValue();
+for (int i = 0; i < n - 1; i++) {
+    for (int j = i + 1; j < n; j++) {
+        if (sims[j] > sims[i]) {
+            float tmpSim = sims[i];
+            sims[i] = sims[j];
+            sims[j] = tmpSim;
+
+            String tmpCat = cats[i];
+            cats[i] = cats[j];
+            cats[j] = tmpCat;
+        }
+    }
 }
-for (Map.Entry<String, Float> entry : scored) {
+
+if (n > 0) {
+    bestCategory = cats[0];
+    bestScore = sims[0];
+}
+for (int i = 0; i < n; i++) {
     JSObject scoreObj = new JSObject();
-    scoreObj.put("category", entry.getKey());
-    scoreObj.put("score", entry.getValue());
+    scoreObj.put("category", cats[i]);
+    scoreObj.put("score", sims[i]);
     clipScoresArray.put(scoreObj);
 }
                 }
