@@ -26,6 +26,8 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.AbstractMap;
+import java.util.ArrayList;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.FloatBuffer;
@@ -192,22 +194,22 @@ public class SmartVisionPlugin extends Plugin {
                     }
 
                     List> scored = new ArrayList<>();
-                    for (Map.Entry<String, float[]> entry : categoryEmbeddings.entrySet()) {
-                        float sim = dotProduct(imageEmbedding, entry.getValue());
-                        scored.add(Map.entry(entry.getKey(), sim));
-                    }
-                    scored.sort((a, b) -> Float.compare(b.getValue(), a.getValue()));
+for (Map.Entry<String, float[]> entry : categoryEmbeddings.entrySet()) {
+    float sim = dotProduct(imageEmbedding, entry.getValue());
+    scored.add(new AbstractMap.SimpleEntry<>(entry.getKey(), sim));
+}
+scored.sort((a, b) -> Float.compare(b.getValue(), a.getValue()));
 
-                    if (!scored.isEmpty()) {
-                        bestCategory = scored.get(0).getKey();
-                        bestScore = scored.get(0).getValue();
-                    }
-                    for (Map.Entry<String, Float> entry : scored) {
-                        JSObject scoreObj = new JSObject();
-                        scoreObj.put("category", entry.getKey());
-                        scoreObj.put("score", entry.getValue());
-                        clipScoresArray.put(scoreObj);
-                    }
+if (!scored.isEmpty()) {
+    bestCategory = scored.get(0).getKey();
+    bestScore = scored.get(0).getValue();
+}
+for (Map.Entry<String, Float> entry : scored) {
+    JSObject scoreObj = new JSObject();
+    scoreObj.put("category", entry.getKey());
+    scoreObj.put("score", entry.getValue());
+    clipScoresArray.put(scoreObj);
+}
                 }
 
                 JSObject ret = new JSObject();
