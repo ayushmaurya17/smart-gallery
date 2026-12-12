@@ -1,18 +1,36 @@
-import { pipeline, env } from '@huggingface/transformers';
-import { createWorker, type Worker } from 'tesseract.js';
+import { registerPlugin, Capacitor } from '@capacitor/core';
 
-// Download quantized model weights once and cache locally in browser/WebView storage
-env.allowLocalModels = false;
-env.useBrowserCache = true;
+export interface SmartVisionLabel {
+  text: string;
+  confidence: number;
+  index: number;
+}
+
+export interface SmartVisionResult {
+  labels: SmartVisionLabel[];
+  extractedText: string;
+  width: number;
+  height: number;
+}
+
+interface SmartVisionPlugin {
+  analyzeImage(options: { dataUrl?: string; uri?: string }): Promise<SmartVisionResult>;
+}
+
+const SmartVision = registerPlugin<SmartVisionPlugin>('SmartVision');
 
 export type SortCategory =
   | 'Travel'
   | 'Products'
+  | 'Health'
+  | 'Vehicles'
+  | 'Fashion'
   | 'Books'
   | 'Glasses'
   | 'Shoes'
   | 'AI'
   | 'Info'
+  | 'Food'
   | 'Uncategorized';
 
 export interface ClassificationResult {
@@ -23,35 +41,33 @@ export interface ClassificationResult {
   extractedText: string;
 }
 
-const CATEGORY_PROMPTS: { category: Exclude<SortCategory, 'Uncategorized'>; prompt: string }[] = [
-  { category: 'Travel', prompt: 'a travel photo of scenery, mountains, beach, monument, hotel, flight ticket, or map' },
-  { category: 'Products', prompt: 'an online shopping product listing, gadget, clothes, price tag, or e-commerce app screenshot' },
-  { category: 'Books', prompt: 'a physical book cover, open book pages, novel, textbook, or reading quote screenshot' },
-  { category: 'Glasses', prompt: 'eyeglasses, sunglasses, spectacles frames, or eyewear product photo' },
-  { category: 'Shoes', prompt: 'shoes, sneakers, running footwear, sandals, or boots' },
-  { category: 'AI', prompt: 'artificial intelligence chat interface, ChatGPT, Claude, Gemini, code editor, or tech diagram' },
-  { category: 'Info', prompt: 'a text document, receipt, bill, bank transaction, notes, list, or informational screenshot' },
+type ActiveCategory = Exclude<SortCategory, 'Uncategorized'>;
+
+const ALL_ACTIVE_CATEGORIES: ActiveCategory[] = [
+  'Travel',
+  'Products',
+  'Health',
+  'Vehicles',
+  'Fashion',
+  'Books',
+  'Glasses',
+  'Shoes',
+  'AI',
+  'Info',
+  'Food',
 ];
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-let classifierInstance: any = null;
-let ocrWorkerInstance: Worker | null = null;
-
 /**
- * Downscales any huge 4K/upscaled image to a tiny canvas data URL in memory.
- * Prevents 2020-era phones (3-4GB RAM) from freezing or running out of memory.
+ * Downscales any image URL/Blob URL to a lightweight 512px JPEG data URL
+ * so native ML Kit decodes it in ~5ms with minimal bridge overhead.
  */
-async function downscaleImage(
-  imageUrl: string,
-  maxDimension: number
-): Promise<{ dataUrl: string; width: number; height: number }> {
+async function toCompactDataUrl(imageUrl: string, maxDimension = 512): Promise<string> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
       const origW = img.naturalWidth || img.width;
       const origH = img.naturalHeight || img.height;
-
       const scale = Math.min(1, maxDimension / Math.max(origW, origH));
       const targetW = Math.max(1, Math.round(origW * scale));
       const targetH = Math.max(1, Math.round(origH * scale));
@@ -67,11 +83,7 @@ async function downscaleImage(
       }
 
       ctx.drawImage(img, 0, 0, targetW, targetH);
-      resolve({
-        dataUrl: canvas.toDataURL('image/jpeg', 0.82),
-        width: origW,
-        height: origH,
-      });
+      resolve(canvas.toDataURL('image/jpeg', 0.85));
     };
     img.onerror = () => reject(new Error('Failed to decode image'));
     img.src = imageUrl;
@@ -79,104 +91,143 @@ async function downscaleImage(
 }
 
 export async function initAIEngines(onStatus?: (msg: string) => void) {
-  try {
-    if (!classifierInstance) {
-      onStatus?.('Loading offline CLIP Vision AI (cached locally)...');
-      classifierInstance = await pipeline(
-        'zero-shot-image-classification',
-        'Xenova/clip-vit-base-patch32',
-        { dtype: 'q8' }
-      );
-    }
-
-    if (!ocrWorkerInstance) {
-      onStatus?.('Initializing fast OCR engine...');
-      ocrWorkerInstance = await createWorker('eng');
-    }
-  } catch (err) {
-    console.error('AI Engine init failed:', err);
-    throw err;
+  if (Capacitor.isNativePlatform()) {
+    onStatus?.('Native ML Kit Vision + OCR ready (hardware accelerated)...');
+  } else {
+    onStatus?.('Running in Web preview mode (build Android APK for full ML Kit)...');
   }
 }
 
-function cleanOcrText(rawText: string, ocrConfidence: number): string {
-  if (ocrConfidence < 58) return '';
-  const cleaned = rawText.replace(/\s+/g, ' ').trim();
-  if (cleaned.length < 12) return '';
+/**
+ * Maps ML Kit's 400+ native object labels + extracted Latin/Devanagari OCR text
+ * into weighted category scores.
+ */
+function scoreSignals(labels: SmartVisionLabel[], extractedText: string): Map<ActiveCategory, number> {
+  const scores = new Map<ActiveCategory, number>();
+  for (const cat of ALL_ACTIVE_CATEGORIES) {
+    scores.set(cat, 0);
+  }
 
-  const alphanumericCount = (cleaned.match(/[a-zA-Z0-9]/g) || []).length;
-  if (alphanumericCount / cleaned.length < 0.55) return '';
+  const add = (cat: ActiveCategory, points: number) => {
+    scores.set(cat, Math.min(0.99, (scores.get(cat) || 0) + points));
+  };
 
-  return cleaned;
+  // 1. Score native ML Kit visual object labels
+  for (const lbl of labels) {
+    const t = lbl.text.toLowerCase();
+    const c = lbl.confidence;
+
+    if (/(shoe|sneaker|footwear|boot|sandal|slipper|heel)/.test(t)) {
+      add('Shoes', c * 0.95);
+    }
+    if (/(glasses|sunglasses|eyewear|goggles|spectacles)/.test(t)) {
+      add('Glasses', c * 0.95);
+    }
+    if (/(vehicle|car|motorcycle|bicycle|scooter|tire|wheel|automobile|motor vehicle|transport)/.test(t)) {
+      add('Vehicles', c * 0.9);
+    }
+    if (/(medicine|pill|capsule|bottle|cosmetics|skin care|lotion|perfume|tube|jar)/.test(t)) {
+      add('Health', c * 0.72);
+    }
+    if (/(book|publication|comic|novel|magazine|paper|newspaper|notebook)/.test(t)) {
+      add('Books', c * 0.82);
+    }
+    if (/(clothing|shirt|jacket|jeans|trousers|dress|hat|cap|watch|bag|backpack|handbag|fashion|textile|apparel)/.test(t)) {
+      add('Fashion', c * 0.85);
+    }
+    if (/(food|meal|dish|snack|drink|coffee|tea|fruit|vegetable|dessert|cake|pizza|burger|cuisine)/.test(t)) {
+      add('Food', c * 0.9);
+    }
+    if (/(mountain|beach|sea|ocean|sky|monument|temple|church|mosque|building|architecture|nature|landscape|forest|river|waterfall|airplane|train)/.test(t)) {
+      add('Travel', c * 0.82);
+    }
+    if (/(computer|laptop|keyboard|monitor|electronics|gadget|phone|mobile|circuit|technology|screen|software|robot)/.test(t)) {
+      add('AI', c * 0.78);
+    }
+    if (/(product|box|packaging|furniture|chair|desk|lamp|toy|tool)/.test(t)) {
+      add('Products', c * 0.65);
+    }
+    if (/(document|receipt|screenshot|poster|menu|sign|text|handwriting)/.test(t)) {
+      add('Info', c * 0.6);
+    }
+  }
+
+  // 2. Score extracted OCR text (high-precision overrides for labels, receipts, UIs)
+  const text = extractedText.toLowerCase().replace(/\s+/g, ' ').trim();
+  if (text.length >= 4) {
+    // Health, supplements & medical products
+    if (/(capsule|capsules|tablet|tablets|syrup|mg\b|mcg\b|iu\b|astaxanthin|omega|vitamin|protein|supplement|dosage|prescription|rx|pharmacy|spf|serum|moisturizer|sunscreen|ointment)/.test(text)) {
+      add('Health', 0.65);
+    }
+
+    // Vehicles & bikes
+    if (/(ex-showroom|on-road|mileage|cc\b|bhp|torque|km\/l|kmpl|abs|alloy|tyre|chassis|bmw|yamaha|royal enfield|ktm|honda|mahindra|tata|suv|sedan)/.test(text)) {
+      add('Vehicles', 0.6);
+    }
+
+    // AI, code & tech UIs
+    if (/(chatgpt|claude|gemini|openai|anthropic|llm|prompt|github|python|typescript|javascript|react|api|ollama|nvidia|rtx|processor|ram|ssd|benchmark)/.test(text)) {
+      add('AI', 0.6);
+    }
+
+    // Footwear
+    if (/(sneaker|footwear|uk \d+|us \d+|eu \d+|nike|adidas|puma|jordan|reebok|new balance|converse)/.test(text)) {
+      add('Shoes', 0.6);
+    }
+
+    // Eyewear
+    if (/(lenskart|eyeglass|sunglass|spectacle|blue cut|zero power|anti-glare|frame width|lens)/.test(text)) {
+      add('Glasses', 0.65);
+    }
+
+    // Fashion & clothing
+    if (/(cotton|linen|oversized|hoodie|t-shirt|shirt|trouser|denim|kurta|size:\s*(s|m|l|xl|xxl)|myntra|ajio|zara|h&m)/.test(text)) {
+      add('Fashion', 0.55);
+    }
+
+    // Travel & bookings
+    if (/(pnr|flight|boarding|irctc|check-in|check-out|booking id|itinerary|hotel|resort|terminal|gate|ghat|tour)/.test(text)) {
+      add('Travel', 0.65);
+    }
+
+    // Food & delivery
+    if (/(swiggy|zomato|kcal|calories|ingredients|veg|non-veg|restaurant|cafe|menu|order food)/.test(text)) {
+      add('Food', 0.6);
+    }
+
+    // Books & reading
+    if (/(chapter \d+|isbn|author|published by|edition|novel|paperback|hardcover|table of contents|preface)/.test(text)) {
+      add('Books', 0.65);
+    }
+
+    // Receipts, UPI payments, OTPs & notes
+    if (/(upi|paid to|debited|credited|transaction id|utr|invoice|tax invoice|gst|receipt|total amount|otp|aadhaar|pan card|roll no|exam|syllabus)/.test(text)) {
+      add('Info', 0.62);
+    }
+
+    // General e-commerce listings (if not already strongly matched to a specific item type)
+    if (/(add to cart|buy now|mrp|₹|rs\.|amazon|flipkart|meesho|discount|% off|free delivery|in stock|ratings|reviews)/.test(text)) {
+      add('Products', 0.45);
+    }
+  }
+
+  return scores;
 }
 
 export async function classifyImageOffline(imageUrl: string): Promise<ClassificationResult> {
-  await initAIEngines();
+  const dataUrl = await toCompactDataUrl(imageUrl, 512);
 
-  // 1. Shrink to 256px thumbnail first so 50MP / 4x-upscaled images process in ~5ms
-  const thumb = await downscaleImage(imageUrl, 256);
-
-  // 2. Run MobileCLIP Vision on the tiny 256px thumbnail
-  const candidateLabels = CATEGORY_PROMPTS.map((c) => c.prompt);
-  const visionOutputs: { label: string; score: number }[] = await classifierInstance(
-    thumb.dataUrl,
-    candidateLabels
-  );
-
-  const scoreMap = new Map<Exclude<SortCategory, 'Uncategorized'>, number>();
-  for (const out of visionOutputs) {
-    const matched = CATEGORY_PROMPTS.find((c) => c.prompt === out.label);
-    if (matched) {
-      scoreMap.set(matched.category, out.score);
-    }
-  }
-
-  const initialTop = Array.from(scoreMap.values()).sort((a, b) => b - a)[0] || 0;
-  const aspectRatio = thumb.height / Math.max(1, thumb.width);
-  const looksLikePhoneScreenshot = aspectRatio >= 1.65 || aspectRatio <= 0.62;
-
-  // 3. Smart Conditional OCR: Only run OCR if it looks like a screenshot OR Vision isn't confident yet
+  let labels: SmartVisionLabel[] = [];
   let extractedText = '';
-  if (ocrWorkerInstance && (looksLikePhoneScreenshot || initialTop < 0.52)) {
-    try {
-      const ocrImage = await downscaleImage(imageUrl, 720);
-      const { data } = await ocrWorkerInstance.recognize(ocrImage.dataUrl);
-      extractedText = cleanOcrText(data.text || '', data.confidence || 0);
-    } catch {
-      extractedText = '';
-    }
+
+  if (Capacitor.isNativePlatform()) {
+    const res = await SmartVision.analyzeImage({ dataUrl });
+    labels = res.labels || [];
+    extractedText = (res.extractedText || '').replace(/\s+/g, ' ').trim();
   }
 
-  const lowerText = extractedText.toLowerCase();
-  if (lowerText.length > 0) {
-    const boost = (cat: Exclude<SortCategory, 'Uncategorized'>, amount: number) => {
-      scoreMap.set(cat, Math.min(0.99, (scoreMap.get(cat) || 0) + amount));
-    };
+  const scoreMap = scoreSignals(labels, extractedText);
 
-    if (/(chatgpt|claude|gemini|prompt|llm|github|python|typescript|api|ollama)/.test(lowerText)) {
-      boost('AI', 0.22);
-    }
-    if (/(add to cart|buy now|mrp|₹|rs\.|amazon|flipkart|myntra|discount|delivery)/.test(lowerText)) {
-      boost('Products', 0.2);
-    }
-    if (/(chapter|author|isbn|page \d+|novel|edition|published)/.test(lowerText)) {
-      boost('Books', 0.2);
-    }
-    if (/(pnr|flight|boarding|irctc|check-in|booking|itinerary|hotel)/.test(lowerText)) {
-      boost('Travel', 0.22);
-    }
-    if (/(sneaker|footwear|uk \d+|size \d+|nike|adidas|puma)/.test(lowerText)) {
-      boost('Shoes', 0.18);
-    }
-    if (/(lenskart|eyeglass|sunglass|frame|lens|power)/.test(lowerText)) {
-      boost('Glasses', 0.2);
-    }
-    if (/(upi|paid to|transaction|invoice|receipt|total|date|otp)/.test(lowerText)) {
-      boost('Info', 0.18);
-    }
-  }
-
-  // 4. Rank categories & detect ambiguity ("Needs Review")
   const ranked = Array.from(scoreMap.entries())
     .map(([category, score]) => ({ category, score }))
     .sort((a, b) => b.score - a.score);
@@ -184,15 +235,20 @@ export async function classifyImageOffline(imageUrl: string): Promise<Classifica
   const best = ranked[0];
   const second = ranked[1];
 
-  const isLowConfidence = !best || best.score < 0.28;
-  const isTooClose = best && second && best.score - second.score < 0.06 && best.score < 0.5;
-  const needsReview = Boolean(isLowConfidence || isTooClose);
+  const isLowConfidence = !best || best.score < 0.35;
+  const isTooClose = Boolean(
+    best &&
+      second &&
+      best.score >= 0.35 &&
+      best.score - second.score < 0.12 &&
+      best.score < 0.72
+  );
 
   return {
     category: isLowConfidence ? 'Uncategorized' : best.category,
-    confidence: best ? best.score : 0,
-    needsReview,
-    topCandidates: ranked.slice(0, 2),
+    confidence: best ? Math.min(0.99, best.score) : 0,
+    needsReview: isLowConfidence || isTooClose,
+    topCandidates: ranked.filter((r) => r.score > 0.1).slice(0, 2),
     extractedText: extractedText.slice(0, 300),
   };
 }

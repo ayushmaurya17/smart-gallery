@@ -17,6 +17,10 @@ import {
   RotateCcw,
   AlertCircle,
   Database,
+  HeartPulse,
+  Car,
+  Shirt,
+  Utensils,
 } from 'lucide-react';
 import {
   classifyImageOffline,
@@ -51,12 +55,16 @@ const CATEGORIES: {
   icon: React.ReactNode;
   accent: string;
 }[] = [
-  { id: 'Travel', label: 'Travel', icon: <Plane className="w-5 h-5" />, accent: 'text-sky-400 bg-sky-500/10 border-sky-500/20' },
+  { id: 'Health', label: 'Health & Meds', icon: <HeartPulse className="w-5 h-5" />, accent: 'text-teal-400 bg-teal-500/10 border-teal-500/20' },
+  { id: 'Vehicles', label: 'Vehicles', icon: <Car className="w-5 h-5" />, accent: 'text-orange-400 bg-orange-500/10 border-orange-500/20' },
+  { id: 'Fashion', label: 'Fashion', icon: <Shirt className="w-5 h-5" />, accent: 'text-pink-400 bg-pink-500/10 border-pink-500/20' },
   { id: 'Products', label: 'Products', icon: <ShoppingBag className="w-5 h-5" />, accent: 'text-amber-400 bg-amber-500/10 border-amber-500/20' },
-  { id: 'Books', label: 'Books', icon: <BookOpen className="w-5 h-5" />, accent: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20' },
   { id: 'Glasses', label: 'Glasses', icon: <Glasses className="w-5 h-5" />, accent: 'text-violet-400 bg-violet-500/10 border-violet-500/20' },
   { id: 'Shoes', label: 'Shoes', icon: <Footprints className="w-5 h-5" />, accent: 'text-rose-400 bg-rose-500/10 border-rose-500/20' },
   { id: 'AI', label: 'AI & Tech', icon: <Cpu className="w-5 h-5" />, accent: 'text-cyan-400 bg-cyan-500/10 border-cyan-500/20' },
+  { id: 'Books', label: 'Books', icon: <BookOpen className="w-5 h-5" />, accent: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20' },
+  { id: 'Travel', label: 'Travel', icon: <Plane className="w-5 h-5" />, accent: 'text-sky-400 bg-sky-500/10 border-sky-500/20' },
+  { id: 'Food', label: 'Food', icon: <Utensils className="w-5 h-5" />, accent: 'text-lime-400 bg-lime-500/10 border-lime-500/20' },
   { id: 'Info', label: 'Info & Notes', icon: <Info className="w-5 h-5" />, accent: 'text-indigo-400 bg-indigo-500/10 border-indigo-500/20' },
   { id: 'Uncategorized', label: 'Other', icon: <HelpCircle className="w-5 h-5" />, accent: 'text-zinc-400 bg-zinc-500/10 border-zinc-500/20' },
 ];
